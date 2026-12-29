@@ -121,6 +121,29 @@ async function loadGlobalBadges(tries = 4) {
   for (let i = 0; i < tries; i++) try { for (const [k, v] of badgeMap(await getJSON('https://api.ivr.fi/v2/twitch/badges/global'))) badgeGlobal.set(k, v); return; }
     catch (e) { await new Promise(r => setTimeout(r, 3000 * (i + 1))); }
 }
+/* The live feed only announces badges for some chatters, so also look each one up, up to 40 per request. */
+const looked = new Map();         // Twitch user id -> time of last lookup
+const fromFeed = new Set();       // badge came from the live feed, which is newer than a lookup
+let lookQ = new Set(), lookBusy = 0, lookWait = 0;
+function wantBadge(id) { if (/^\d+$/.test(id) && Date.now() - (looked.get(id) || 0) > 300000) { looked.set(id, Date.now()); lookQ.add(id); } }
+async function lookupBadges() {
+  if (lookBusy >= 3 || !lookQ.size || Date.now() < lookWait) return;
+  lookBusy++; const ids = [...lookQ].slice(-40);   // newest first, they are still on screen
+  ids.forEach(i => lookQ.delete(i));
+  const c = new AbortController(), timer = setTimeout(() => c.abort(), 10000);
+  try {
+    const query = '{users{' + ids.map(i => `u${i}:userByConnection(platform:TWITCH,platformId:"${i}"){style{activeBadgeId}}`).join(' ') + '}}';
+    const res = await fetch('https://7tv.io/v4/gql', { method:'POST', headers:{ 'content-type':'application/json' }, body:JSON.stringify({ query }), signal:c.signal });
+    const d = res.ok && await res.json(); if (!d || !d.data) throw new Error('badge lookup ' + res.status);
+    for (const i of ids) {
+      const u = d.data.users['u' + i], b = u && u.style && u.style.activeBadgeId, had = stvBadgeOf.get(i);
+      if (b ? b === had || fromFeed.has(i) : !had || fromFeed.has(i)) continue;
+      b ? stvBadgeOf.set(i, b) : stvBadgeOf.delete(i); refresh(i);
+    }
+  } catch (e) { lookWait = Date.now() + 5000; if (lookQ.size < 2000) ids.forEach(i => lookQ.add(i)); console.warn(e.message); }
+  finally { clearTimeout(timer); lookBusy--; }
+}
+setInterval(lookupBadges, 250);
 /* 7TV badge first, then Twitch's own order (role, subscriber, chosen badge). */
 function badgesFor(m) {
   const out = [], s = stvBadgeOf.get(m.userId);
@@ -192,6 +215,7 @@ function on7(type, b) {
   for (const c of (o.user && o.user.connections) || []) if (c.platform === 'TWITCH') {
     const gone = type === 'entitlement.delete';
     if (o.kind === 'BADGE') {
+      gone ? fromFeed.delete(c.id) : fromFeed.add(c.id);
       if (!gone) { if (stvBadgeOf.get(c.id) === o.ref_id) continue; stvBadgeOf.set(c.id, o.ref_id); }
       else if (stvBadgeOf.get(c.id) === o.ref_id) stvBadgeOf.delete(c.id); else continue;
     } else {
@@ -296,6 +320,7 @@ function onLine(ws, line) {
     const key = t['source-id'] || t.id; if (seen.has(key)) return; seen.add(key); if (seen.size > 2000) seen.delete(seen.values().next().value);
     if (!foreign && /^!refreshemotes\b/i.test(text) && (t.mod === '1' || /broadcaster|moderator/.test(badges))) loadEmotes();
     if ((foreign && !SHARED) || HIDE.has(login) || ASCII_ART.test(text) || (!SHOW_CMD && text.startsWith('!'))) return;
+    if (MAX_BADGES) wantBadge(t['user-id']);
     push({ id:t.id, userId:t['user-id'], room:foreign ? t['source-room-id'] : null, name:t['display-name'] || login, badges, mod:!foreign && t.mod === '1', sub:!foreign && t.subscriber === '1', emotes:t.emotes, text });
   }
 }
